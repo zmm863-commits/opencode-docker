@@ -1,0 +1,51 @@
+# 极空间 / 群晖 GUI 专用最小配置（Compose 项目直接粘贴这一份）
+#
+# 和 docker-compose.build.yml 的区别：
+#   · 没有 build: 段 —— 只用本地已导入的镜像，点「重新构建」不会再联网拉任何东西
+#   · user: "0:0" —— NAS 上挂载目录归 root 所有，容器内 UID 1000 会 EACCES
+#   · 端口直接写死 4096，不依赖 .env（NAS 的 compose 通常不在项目目录下执行）
+#
+# 用法：极空间 → Docker → 项目 → opencode →「Compose 配置」→ 整段替换成下面内容 →
+#      把 OPENCODE_PASSWORD 改成你的密码 → 保存 → 重新构建。
+name: opencode
+
+services:
+  opencode:
+    # 自建镜像（有 git/bash/curl）：构建过一次，本地就有了
+    image: opencode-local:2.4.3
+    # 如果上面这个镜像名不存在，换成官方镜像：
+    # image: ghcr.io/anomalyco/opencode:2.4.3
+    container_name: opencode
+    # 关键一行：以 root 运行。NAS 的挂载目录是 root 建的，UID 1000 写不进去就会
+    # EACCES: permission denied, mkdir '/home/opencode/.local/share/opencode/log'
+    user: "0:0"
+    restart: unless-stopped
+    init: true
+    working_dir: /workspace
+    command: ["serve", "--hostname", "0.0.0.0", "--port", "4096"]
+
+    ports:
+      - "4096:4096"
+
+    environment:
+      OPENCODE_PASSWORD: "换成你的强密码"
+      TZ: Asia/Shanghai
+      HOME: /home/opencode
+      PUID: "0"
+      PGID: "0"
+
+    volumes:
+      # 会话库（sqlite）—— 丢了历史会话就没了
+      - ./data/build-data:/home/opencode/.local/share/opencode
+      # 全局配置 opencode.jsonc / agents / commands
+      - ./data/build-config:/home/opencode/.config/opencode
+      # 运行状态
+      - ./data/build-state:/home/opencode/.local/state/opencode
+      # agent 干活的项目目录
+      - ./workspace:/workspace
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

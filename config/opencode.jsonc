@@ -1,0 +1,34 @@
+{
+  // OpenCode 全局配置模板（容器化部署用）
+  //
+  // 用法：放到挂载出来的配置目录里，例如官方镜像方案的 data/config/opencode.jsonc
+  //      （./scripts/oc init 会自动复制一份；已有文件不会被覆盖）
+  // 完整字段与取值见 https://opencode.ai/config.json
+  "$schema": "https://opencode.ai/config.json",
+
+  // 容器内禁止自动升级：版本由镜像 tag（OPENCODE_VERSION）决定，
+  // 让它在容器里自更新会和镜像里烘进去的二进制打架。
+  "update": "disable",
+
+  // 容器里的 shell。实测 opencode v2.4.3 在 shell=/bin/sh 下 shell 工具工作正常
+  // （执行 echo / uname 均已验证）。自建镜像装了 bash，可以改成 "/bin/bash" 换取
+  // 更好的兼容性（heredoc、[[ ]]、管道失败检测等）。
+  "shell": "/bin/sh",
+
+  // 默认模型：取消注释并改成你在用的 provider/model。
+  // 列可用模型：docker compose exec opencode opencode models
+  //   "model": "deepseek/deepseek-chat",
+  //   "model": "anthropic/claude-sonnet-5-5",
+  //   "model": "openai/gpt-6.1-sol",
+
+  // 权限：让 agent 在危险动作前先问。
+  // action 已确认可用：shell / edit；resource 是匹配字符串（支持通配）。
+  "permissions": [
+    { "action": "shell", "resource": "git push *", "effect": "ask" },
+    { "action": "shell", "resource": "rm -rf *", "effect": "ask" },
+    { "action": "shell", "resource": "docker *", "effect": "ask" }
+  ]
+
+  // 需要 MCP、skills、自定义 agent 时，把对应目录放进挂载出来的配置目录即可，
+  // 结构见 README「扩展」一节：agents/ commands/ skills/ plugins/。
+}

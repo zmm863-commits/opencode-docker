@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+# OpenCode 容器化 · 日常操作入口
+#
+#   ./scripts/oc init            生成 .env（随机密码）、建目录、铺配置模板
+#   ./scripts/oc up              启动（官方镜像方案）
+#   ./scripts/oc up build        启动（自建镜像方案，含 git/bash/curl）
+#   ./scripts/oc health          探活 + 打印服务信息
+#   ./scripts/oc url             打印访问地址
+#   ./scripts/oc password        打印当前密码
+#   ./scripts/oc pair            生成一次性登录链接（浏览器点开即登录，5 分钟有效）
+#   ./scripts/oc logs [-f]       看日志
+#   ./scripts/oc shell           进容器（sh）
+#   ./scripts/oc run "问题"       在容器里对既有服务发一条任务，打印回答
+#   ./scripts/oc smoke           零密钥冒烟（用 opencode 自带免费模型跑一次）
+#   ./scripts/oc paths           打印容器内 opencode 各路径
+#   ./scripts/oc backup          备份 data/（会短暂停容器保证 sqlite 一致）
+#   ./scripts/oc restore 文件     从备份恢复（-y 跳过确认）
+#   ./scripts/oc chown           把 /workspace 归属改回宿主机用户
+#   ./scripts/oc doctor [build]  自诊断：环境/配置/镜像/容器/端口/日志一次查完
+#   ./scripts/oc smoke-container 绕开 compose 直接 docker run，分清镜像问题还是接线问题
+#   ./scripts/oc fix-perms       把 data/ 与 workspace/ 属主改成 PUID:PGID（非 root 方案必需）
+#   ./scripts/oc bench           只测各镜像源的实时速度（看哪个快，不拉）
+#   ./scripts/oc fetch-image     测速挑最快的源 → 拉 → 验摘要 → 打标签
+#   ./scripts/oc fetch-resume N  「每连接被掐断」的网络专用：分段续传 + 本地装配镜像包
+#   ./scripts/oc pull / build / restart / down / ps / config / verify
+#
+# 环境变量：
+#   OC_VARIANT=official|build   默认方案（默认 official）
+#   OC_COMPOSE=<path>           直接指定 compose 文件
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+usage() {
+  awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"
+  exit "${1:-0}"
+}
+
+die() { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
+ok()  { printf '\033[32m✓ %s\033[0m\n' "$*"; }
+info(){ printf '\033[36m· %s\033[0m\n' "$*"; }
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "本机没有 docker，先把工程拷到装了 Docker 的机器上运行"
+  docker info >/dev/null 2>&1 || die "docker 守护进程不可用（不是 root？docker 服务没起来？）"
+  docker compose version >/dev/null 2>&1 || die "缺少 docker compose v2 插件"
+}
+
+resolve_compose() {
+  local variant="${1:-${OC_VARIANT:-official}}"
+  case "$variant" in
+    official|"") COMPOSE_FILE="${OC_COMPOSE:-$ROOT/docker-compose.yml}"; VARIANT=official ;;
+    build)       COMPOSE_FILE="${OC_COMPOSE:-$ROOT/docker-compose.build.yml}"; VARIANT=build ;;
+    *)           die "未知方案：$variant（可选 official / build）" ;;
+  esac
+  [ -f "$COMPOSE_FILE" ] || die "compose 文件不存在：$COMPOSE_FILE"
+}
+
+dc() { docker compose -f "$COMPOSE_FILE" "$@"; }
+
+env_get() {
+  [ -f .env ] || return 0
+  grep -E "^[[:space:]]*$1=" .env | tail -1 | cut -d= -f2- | sed 's/[[:space:]]*$//'
+}
+
+port_main() { local p="${OPENCODE_PORT:-$(env_get OPENCODE_PORT)}"; echo "${p:-4096}"; }
+bind_main() { local b="${OPENCODE_BIND:-$(env_get OPENCODE_BIND)}"; echo "${b:-127.0.0.1}"; }
+pass_main() { local p="${OPENCODE_PASSWORD:-$(env_get OPENCODE_PASSWORD)}"; printf '%s' "${p:-}"; }
+
+local_url() {
+  local bind; bind="$(bind_main)"
+  case "$bind" in 0.0.0.0|"") bind=127.0.0.1 ;; esac
+  echo "http://${bind}:$(port_main)"
+}
+
+cmd_init() {
+  local cfgdir datadir
+  if [ -f .env ]; then
+    info ".env 已存在，保留不动（要重置密码就手动改 OPENCODE_PASSWORD）"
+  else
+    local pw
+    pw="$(head -c 48 /dev/urandom | base64 | tr -d '/+=\n' | cut -c1-24)"
+    sed "s|^OPENCODE_PASSWORD=.*|OPENCODE_PASSWORD=${pw}|" .env.example > .env
+    chmod 600 .env
+    ok "已生成 .env（随机密码，见 ./scripts/oc password）"
+  fi
+  if [ "${OC_VARIANT:-official}" = build ]; then
+    datadir="$(env_get OPENCODE_BUILD_DATA_DIR)"; cfgdir="$(env_get OPENCODE_BUILD_CONFIG_DIR)"
+    datadir="${datadir:-./data/build-data}"; cfgdir="${cfgdir:-./data/build-config}"
+  else
+    datadir="$(env_get OPENCODE_DATA_DIR)"; cfgdir="$(env_get OPENCODE_CONFIG_DIR)"
+    datadir="${datadir:-./data/data}"; cfgdir="${cfgdir:-./data/config}"
+  fi
+  local dirs=("$datadir" "$cfgdir" ./data/state ./data/build-state)
+  local bd bc ws
+  bd="$(env_get OPENCODE_BUILD_DATA_DIR || true)"; if [ -n "$bd" ]; then dirs+=("$bd"); fi
+  bc="$(env_get OPENCODE_BUILD_CONFIG_DIR || true)"; if [ -n "$bc" ]; then dirs+=("$bc"); fi
+  ws="$(env_get WORKSPACE_DIR || true)"; if [ -n "$ws" ]; then dirs+=("$ws"); fi
+  mkdir -p "${dirs[@]}"
+  if [ ! -f "$cfgdir/opencode.jsonc" ]; then
+    cp config/opencode.jsonc "$cfgdir/opencode.jsonc"
+    ok "已铺配置模板：$cfgdir/opencode.jsonc"
+  fi
+  # 自建镜像以非 root（PUID）运行，宿主机上由 root 建出来的目录它写不了 —— 提前把属主对齐
+  local p_uid p_gid
+  p_uid="$(env_get PUID)"; p_uid="${p_uid:-1000}"
+  p_gid="$(env_get PGID)"; p_gid="${p_gid:-1000}"
+  if [ "$(id -u)" = "0" ]; then
+    chown -R "${p_uid}:${p_gid}" "${dirs[@]}" 2>/dev/null \
+      && ok "数据/工作目录属主已对齐 ${p_uid}:${p_gid}（避免容器内 EACCES）" \
+      || warn "属主没改成 ${p_uid}:${p_gid}，若容器日志出现 EACCES 就手动 ./scripts/oc fix-perms"
+  fi
+}
+
+cmd_fix_perms() {
+  local uid gid
+  uid="$(env_get PUID)"; uid="${uid:-1000}"
+  gid="$(env_get PGID)"; gid="${gid:-1000}"
+  [ "$(id -u)" = "0" ] || die "需要 root：sudo ./scripts/oc fix-perms"
+  mkdir -p data workspace
+  chown -R "${uid}:${gid}" data workspace
+  ok "data/ 与 workspace/ 归属已改为 ${uid}:${gid}"
+}
+
+cmd_doctor() { bash "$ROOT/scripts/doctor.sh" "$@"; }
+cmd_smoke_container() { bash "$ROOT/scripts/smoke-container.sh" "$@"; }
+
+cmd_up() {
+  need_docker; resolve_compose "${1:-}"
+  [ -f .env ] || die "没有 .env，先跑 ./scripts/oc init"
+  [ -n "$(pass_main)" ] || die ".env 里的 OPENCODE_PASSWORD 是空的"
+  dc up -d
+  info "等待服务就绪…"
+  local i
+  for i in $(seq 1 30); do
+    if dc ps --status running 2>/dev/null | grep -q opencode; then break; fi
+    sleep 1
+  done
+  cmd_health || { echo; die "服务没起来，看日志：./scripts/oc logs"; }
+  echo
+  ok "地址：$(local_url)   （用户 opencode / 密码：./scripts/oc password）"
+}
+
+cmd_health() {
+  need_docker; resolve_compose "${OC_VARIANT:-official}"
+  local url code; url="$(local_url)/api/info"
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -u "opencode:$(pass_main)" "$url" 2>/dev/null || true)"
+  local state; state="$(docker inspect -f '{{.State.Status}}' opencode 2>/dev/null || echo missing)"
+  local health; health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' opencode 2>/dev/null || echo none)"
+  printf '  容器状态 : %s\n  健康检查 : %s\n  /api/info: HTTP %s\n' "$state" "$health" "${code:-000}"
+  if [ "$code" = "200" ]; then
+    curl -s --max-time 5 -u "opencode:$(pass_main)" "$url" | sed 's/^/  /' ; echo
+    ok "服务可用"
+    return 0
+  fi
+  return 1
+}
+
+public_url() {
+  local host; host="$(bind_main)"
+  case "$host" in
+    0.0.0.0|"") host="$(hostname -I 2>/dev/null | awk '{print $1}')"; host="${host:-127.0.0.1}" ;;
+  esac
+  echo "${OC_PUBLIC_URL:-http://${host}:$(port_main)}"
+}
+
+cmd_pair() {
+  need_docker; resolve_compose "${OC_VARIANT:-official}"
+  # 服务端的 /api/pair 由容器内的 opencode 客户端去调（官方镜像没有 curl，只能借它）
+  local raw code
+  raw="$(dc exec -T opencode opencode --server http://127.0.0.1:4096 api POST /api/pair 2>/dev/null | tr -d '\r')"
+  code="$(printf '%s' "$raw" | sed -n 's/.*"code":"\([^"]*\)".*/\1/p')"
+  [ -n "$code" ] || die "拿不到配对码，原始返回：${raw:-（空，服务没起来？）}"
+  echo "$(public_url)/auth/connect/$code"
+  echo
+  info "5 分钟内一次性有效；浏览器打开即登录（写入 30 天会话 cookie）。"
+  info "过期就再跑一次 ./scripts/oc pair"
+}
+
+cmd_url() { echo "$(local_url)"; }
+cmd_password() { echo "$(pass_main)"; }
+
+cmd_shell() { need_docker; resolve_compose "${OC_VARIANT:-official}"; dc exec opencode sh; }
+cmd_paths() { need_docker; resolve_compose "${OC_VARIANT:-official}"; dc exec -T opencode opencode debug paths; }
+
+cmd_run() {
+  need_docker; resolve_compose "${OC_VARIANT:-official}"
+  [ $# -gt 0 ] || die "用法：./scripts/oc run \"你的问题\""
+  # 客户端挂到容器内既有的 serve 上（OPENCODE_PASSWORD 已在容器环境里）
+  dc exec -T opencode opencode --server http://127.0.0.1:4096 run "$@"
+}
+
+cmd_smoke() {
+  need_docker; resolve_compose "${OC_VARIANT:-official}"
+  info "用免费模型跑一次真实任务（不需要任何 API Key）"
+  dc exec -T opencode opencode --server http://127.0.0.1:4096 \
+     run --model opencode/big-pickle "用 shell 执行 echo oc-smoke-ok 并只回复输出内容"
+}
+
+cmd_logs() { need_docker; resolve_compose "${OC_VARIANT:-official}"; dc logs "$@"; }
+cmd_down() { need_docker; resolve_compose "${OC_VARIANT:-official}"; dc down "$@"; }
+cmd_ps()   { need_docker; resolve_compose "${OC_VARIANT:-official}"; dc ps; }
+cmd_config() { need_docker; resolve_compose "${OC_VARIANT:-official}"; dc config; }
+cmd_restart() { need_docker; resolve_compose "${OC_VARIANT:-official}"; dc restart; cmd_health || true; }
+registry_main() { local r="${OPENCODE_REGISTRY:-$(env_get OPENCODE_REGISTRY)}"; echo "${r:-ghcr.io}"; }
+
+# 拉镜像：默认先量速度再挑最快的源（直连 ghcr.io 在国内常掉到 0~几十 KB/s）。
+# 想省掉测速的 30 秒：OC_NO_BENCH=1 ./scripts/oc pull（只直连试一次，失败再兜底）
+cmd_pull() {
+  need_docker; resolve_compose "${OC_VARIANT:-official}"
+  if [ "${OC_NO_BENCH:-0}" = "1" ]; then
+    info "跳过测速，先直连试一次"
+    local ver; ver="${OPENCODE_VERSION:-$(env_get OPENCODE_VERSION)}"; ver="${ver:-2.4.3}"
+    if [ "${VARIANT}" = build ]; then
+      docker pull "$(registry_main)/anomalyco/opencode:${ver}" 2>&1 | tail -3 && { ok "基础镜像已就绪"; return 0; }
+    else
+      dc pull 2>&1 | tail -3 && { ok "镜像已就绪（./scripts/oc up 生效）"; return 0; }
+    fi
+    warn "直连不可用，转镜像源兜底"
+  fi
+  bash "$ROOT/scripts/fetch-image.sh" "${1:-}" || return 1
+  ok "镜像已就绪（./scripts/oc up 重建容器生效）"
+}
+
+cmd_bench() { bash "$ROOT/scripts/fetch-image.sh" --bench; }
+
+cmd_fetch_image() { need_docker; bash "$ROOT/scripts/fetch-image.sh" "$@"; }
+
+# 链路按固定字节截断（典型：永远停在 12.58MB = 12 MiB）时用：分段续传 + 本地装配
+cmd_fetch_resume() {
+  command -v python3 >/dev/null 2>&1 || die "需要 python3"
+  local ver="${OPENCODE_VERSION:-$(env_get OPENCODE_VERSION)}"; ver="${ver:-2.4.3}"
+  local chunk="${1:-8388608}"
+  local reg="${OPENCODE_REGISTRY:-$(env_get OPENCODE_REGISTRY)}"; reg="${reg:-ghcr.io}"
+  info "分段上限 $((chunk / 1048576)) MiB，源 ${reg}，版本 ${ver}"
+  python3 "$ROOT/scripts/fetch-resume.py" --registry "$reg" --version "$ver" --chunk-size "$chunk" "$@"
+}
+
+cmd_build() {
+  need_docker; resolve_compose build
+  if ! dc build 2>&1 | tail -20; then
+    echo
+    warn "构建失败若停在「Pull complete / unexpected EOF / connection reset」，那是拉基础镜像断了，不是 Dockerfile 的问题"
+    info "换源重试： OPENCODE_REGISTRY=ghcr.nju.edu.cn ./scripts/oc build"
+    info "或先兜底取镜像： ./scripts/oc fetch-image"
+    return 1
+  fi
+  ok "自建镜像构建完成（用 ./scripts/oc up build 启动）"
+}
+
+cmd_backup() {
+  need_docker; resolve_compose "${OC_VARIANT:-official}"
+  mkdir -p backups
+  local out="backups/opencode-$(date +%Y%m%d-%H%M%S).tar.gz"
+  info "先停容器，确保 sqlite（opencode.db + wal/shm）一致"
+  dc stop >/dev/null 2>&1 || true
+  tar -czf "$out" data
+  dc start >/dev/null 2>&1 || true
+  ok "备份完成：$out ($(du -h "$out" | cut -f1))"
+  echo "  恢复：./scripts/oc restore $out"
+}
+
+cmd_restore() {
+  need_docker
+  local f="${1:-}"; [ -n "$f" ] && shift || true
+  [ -n "$f" ] || die "用法：./scripts/oc restore backups/xxx.tar.gz [-y]"
+  [ -f "$f" ] || die "备份文件不存在：$f"
+  local assume_yes=0; if [ "${1:-}" = "-y" ]; then assume_yes=1; fi
+  resolve_compose "${OC_VARIANT:-official}"
+  local target; target="$(cd "$ROOT" && pwd)/data"
+  info "将把 $(realpath "$f") 解压覆盖到：$target"
+  if [ "$assume_yes" -ne 1 ]; then
+    printf '确认？(输入 yes 继续) '; read -r ans
+    [ "$ans" = yes ] || die "已取消"
+  fi
+  dc down >/dev/null 2>&1 || true
+  tar -xzf "$f" -C "$ROOT"
+  ok "恢复完成，用 ./scripts/oc up 启动"
+}
+
+cmd_chown() {
+  need_docker; resolve_compose "${OC_VARIANT:-official}"
+  local uid gid
+  uid="$(id -u)"; gid="$(id -g)"
+  dc exec -T opencode chown -R "${uid}:${gid}" /workspace
+  ok "/workspace 归属已改为 ${uid}:${gid}"
+}
+
+cmd_verify() { bash "$ROOT/scripts/verify.sh" "$@"; }
+
+main() {
+  local sub="${1:-help}"; shift || true
+  case "$sub" in
+    init) cmd_init "$@" ;;
+    up) cmd_up "$@" ;;
+    down) cmd_down "$@" ;;
+    restart) cmd_restart "$@" ;;
+    ps|status) cmd_ps "$@" ;;
+    config) cmd_config "$@" ;;
+    logs) cmd_logs "$@" ;;
+    health) cmd_health "$@" ;;
+    url) cmd_url "$@" ;;
+    pair) cmd_pair "$@" ;;
+    password|pass) cmd_password "$@" ;;
+    shell) cmd_shell "$@" ;;
+    paths) cmd_paths "$@" ;;
+    run) cmd_run "$@" ;;
+    smoke) cmd_smoke "$@" ;;
+    pull) cmd_pull "$@" ;;
+    bench) cmd_bench "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    smoke-container|smoke-raw) cmd_smoke_container "$@" ;;
+    fix-perms|chown-data) cmd_fix_perms "$@" ;;
+    fetch-image|fetch) cmd_fetch_image "$@" ;;
+    fetch-resume|resume) shift || true; cmd_fetch_resume "$@" ;;
+    build) cmd_build "$@" ;;
+    backup) cmd_backup "$@" ;;
+    restore) cmd_restore "$@" ;;
+    chown) cmd_chown "$@" ;;
+    verify) cmd_verify "$@" ;;
+    help|-h|--help) usage 0 ;;
+    *) usage 1 ;;
+  esac
+}
+
+main "$@"

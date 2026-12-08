@@ -1,0 +1,81 @@
+# OpenCode 容器化 · 自建镜像方案（含 git / bash / curl / jq，非 root 运行）
+#
+# 这是一份独立完整的 compose 文件，不是 override：
+#   ./scripts/oc build && ./scripts/oc up build
+#   等价于 docker compose -f docker-compose.build.yml up -d --build
+#
+# 和官方镜像方案的差别：
+#   · 容器用户 = opencode（UID/GID 默认 1000），工作区文件归属正常
+#   · 有 git，快照/worktree/diff 能力完整
+#   · 家目录换到 /home/opencode，所以数据卷路径跟着变（注意别和官方方案混用目录）
+name: opencode-build
+
+services:
+  opencode:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        OPENCODE_REGISTRY: ${OPENCODE_REGISTRY:-ghcr.io}
+        OPENCODE_VERSION: ${OPENCODE_VERSION:-2.4.3}
+        # 这是「镜像内 opencode 用户的 uid」，固定 1000，别跟运行时的 PUID 混
+        PUID: ${IMAGE_UID:-1000}
+        PGID: ${IMAGE_GID:-1000}
+    image: opencode-local:${OPENCODE_VERSION:-2.4.3}
+    container_name: opencode
+    # NAS（极空间/群晖）上挂载目录通常归 root，容器内 UID 1000 会 EACCES。
+    # 默认以 root 运行最省事；想坚持非 root：改成 "1000:1000"，并把宿主机挂载目录
+    # chown -R 1000:1000，同时把 .env 的 PUID/PGID 设成 1000。
+    user: "${OC_USER:-0:0}"
+    restart: unless-stopped
+    init: true
+    working_dir: /workspace
+    command: ["serve", "--hostname", "0.0.0.0", "--port", "4096"]
+
+    ports:
+      - "${OPENCODE_BIND:-127.0.0.1}:${OPENCODE_PORT:-4096}:4096"
+
+    environment:
+      OPENCODE_PASSWORD: ${OPENCODE_PASSWORD:?缺少 OPENCODE_PASSWORD，请先运行 ./scripts/oc init}
+      TZ: ${TZ:-Asia/Shanghai}
+      HOME: /home/opencode
+      # 入口脚本据此降权并修挂载目录属主：改成你宿主机上的 id -u / id -g 即可
+      PUID: ${PUID:-0}
+      PGID: ${PGID:-0}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+      NODE_EXTRA_CA_CERTS: ${NODE_EXTRA_CA_CERTS:-}
+      # 可选：让容器内的 git 提交带上身份
+      GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-}
+      GIT_AUTHOR_EMAIL: ${GIT_AUTHOR_EMAIL:-}
+      GIT_COMMITTER_NAME: ${GIT_AUTHOR_NAME:-}
+      GIT_COMMITTER_EMAIL: ${GIT_AUTHOR_EMAIL:-}
+
+    volumes:
+      - ${OPENCODE_BUILD_DATA_DIR:-./data/build-data}:/home/opencode/.local/share/opencode
+      - ${OPENCODE_BUILD_CONFIG_DIR:-./data/build-config}:/home/opencode/.config/opencode
+      - ./data/build-state:/home/opencode/.local/state/opencode
+      - ${WORKSPACE_DIR:-./workspace}:/workspace
+      # 探活脚本已烘进镜像，无需挂载
+
+    healthcheck:
+      test: ["CMD", "sh", "/usr/local/bin/oc-healthcheck"]
+      interval: 30s
+      timeout: 8s
+      retries: 5
+      start_period: 30s
+
+    security_opt:
+      - no-new-privileges:true
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

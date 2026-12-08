@@ -1,0 +1,59 @@
+# OpenCode 反向代理示例（局域网域名 + HTTPS 场景）
+# 放到 /etc/nginx/conf.d/opencode.conf 后 nginx -t && systemctl reload nginx
+#
+# 为什么必须关闭缓冲、放宽超时：
+#   OpenCode 的 Web UI 与 API 用长连接推送流式响应（SSE / HTTP 流），
+#   nginx 默认缓冲会把流式输出攒成一坨、甚至 60 秒就掐断连接。
+#
+# 前置条件：容器端口只绑在 127.0.0.1（默认），nginx 才适合做唯一入口。
+server {
+    listen 80;
+    server_name opencode.example.lan;
+
+    # 附件/图片上传
+    client_max_body_size 100m;
+
+    location / {
+        proxy_pass http://127.0.0.1:4096;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # WebSocket（终端/PTY 通道）
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection "upgrade";
+
+        # 流式输出：别缓冲、别截断
+        proxy_buffering    off;
+        proxy_cache        off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+
+        # opencode 自己的密码认证已经生效（Basic realm="Secure Area"），
+        # 如需再加一层网关认证，取消下面注释：
+        # auth_basic           "OpenCode";
+        # auth_basic_user_file /etc/nginx/.htpasswd;
+    }
+}
+
+# HTTPS（需要证书时启用）
+#
+# server {
+#     listen 443 ssl;
+#     server_name opencode.example.lan;
+#     ssl_certificate     /etc/nginx/certs/opencode.crt;
+#     ssl_certificate_key /etc/nginx/certs/opencode.key;
+#     client_max_body_size 100m;
+#     location / {
+#         proxy_pass http://127.0.0.1:4096;
+#         proxy_http_version 1.1;
+#         proxy_set_header Host $host;
+#         proxy_set_header Upgrade $http_upgrade;
+#         proxy_set_header Connection "upgrade";
+#         proxy_buffering off;
+#         proxy_read_timeout 3600s;
+#     }
+# }

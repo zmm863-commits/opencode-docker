@@ -1,0 +1,17 @@
+# 本机密钥与运行数据，绝不入库
+.env
+登录信息.txt
+data/
+backups/
+dist/
+*.tar.gz
+
+# 工作区内容由使用者自己管理
+workspace/*
+!workspace/.gitkeep
+
+# 编辑器/系统垃圾
+.DS_Store
+*.swp
+.idea/
+.vscode/
