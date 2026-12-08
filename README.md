@@ -37,10 +37,11 @@
 | `opencode-2.4.3-docker.tar.gz` | 144 MB | `gunzip -c … \| docker load` 用 |
 | `opencode-2.4.3-docker.tar` | 286 MB | 极空间/群晖 GUI「导入镜像」直接用，免解压 |
 
-两个离线包都在 **Releases** 页（GitHub / Gitee 各一份）：
+离线包在 **Releases** 页：
 
-- GitHub：`https://github.com/zmm863-commits/opencode-docker/releases/latest`
-- Gitee：`https://gitee.com/paopaocat/opencode-docker/releases`
+- GitHub（两个包齐全）：`https://github.com/zmm863-commits/opencode-docker/releases/latest`
+- Gitee（国内快；附件限 100MB，故 `.tar.gz` 按 90MB 分成 `-0`/`-1` 两片，`cat` 重组，
+  说明见 Release 正文）：`https://gitee.com/paopaocat/opencode-docker/releases`
 
 校验（下载后先验再用）：
 
