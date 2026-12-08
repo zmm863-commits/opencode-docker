@@ -24,14 +24,24 @@ agent 会真的执行命令、读写挂进去的目录，所以只挂你想让�
 
 **第一步，拿到镜像。** 两条路，选一条：
 
+离线包（链路差就用它），去仓库的 Releases 页下载，两个文件二选一：
+
+`opencode-2.4.3-docker.tar.gz`（144MB，配合 `docker load` 用）
+`opencode-2.4.3-docker.tar`（286MB，极空间 GUI「导入镜像」直接选它，免解压）
+
+GitHub（两个文件齐全）：https://github.com/zmm863-commits/opencode-docker/releases/latest
+Gitee（国内下载快）：https://gitee.com/paopaocat/opencode-docker/releases
+Gitee 附件限 100MB，那边的 `.tar.gz` 分成 `-0`/`-1` 两片，页面里有 `cat` 重组命令。
+
+在线拉取（链路通畅时）：
+
 ```
-离线导入：docker load -i opencode-2.4.3-docker.tar
-在线拉取：docker pull ghcr.nju.edu.cn/anomalyco/opencode:2.4.3
-          docker tag  ghcr.nju.edu.cn/anomalyco/opencode:2.4.3 \
-                     ghcr.io/anomalyco/opencode:2.4.3
+docker pull ghcr.nju.edu.cn/anomalyco/opencode:2.4.3
+docker tag  ghcr.nju.edu.cn/anomalyco/opencode:2.4.3 \
+           ghcr.io/anomalyco/opencode:2.4.3
 ```
 
-第二条里的 `tag` 不能省。
+`tag` 那行不能省。
 
 编排文件里写的是官方名，名字对不上就会去联网重拉。
 
@@ -155,5 +165,7 @@ NAS 的 Docker 界面里，除了「Compose 项目」，往往还有一个「网
 模型不用配密钥也能先试。选免费模型 `opencode/big-pickle`，用来验证链路通不通。
 
 真要干活，在设置里填自己的模型 API Key，然后把项目放进 `./workspace` 那个目录。
+
+源码、完整部署指南和排错表都在仓库里，离线包在 Releases 页。
 
 （完）
